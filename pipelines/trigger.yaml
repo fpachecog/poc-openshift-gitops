@@ -1,0 +1,60 @@
+apiVersion: triggers.tekton.dev/v1beta1
+kind: TriggerTemplate
+metadata:
+  name: poc-openshift-trigger
+spec:
+  params:
+  - name: git-revision
+  resourcetemplates:
+  - apiVersion: tekton.dev/v1beta1
+    kind: PipelineRun
+    metadata:
+      generateName: poc-openshift-
+    spec:
+      pipelineRef:
+        name: poc-openshift-pipeline
+      params:
+      - name: git-revision
+        value: $(tt.params.git-revision)
+      workspaces:
+      - name: shared-workspace
+        volumeClaimTemplate:
+          spec:
+            accessModes: [ReadWriteOnce]
+            resources:
+              requests:
+                storage: 1Gi
+---
+apiVersion: triggers.tekton.dev/v1beta1
+kind: TriggerBinding
+metadata:
+  name: poc-openshift-binding
+spec:
+  params:
+  - name: git-revision
+    value: $(body.head_commit.id)
+---
+apiVersion: triggers.tekton.dev/v1beta1
+kind: EventListener
+metadata:
+  name: poc-openshift-listener
+spec:
+  serviceAccountName: pipeline
+  triggers:
+  - bindings:
+    - ref: poc-openshift-binding
+    template:
+      ref: poc-openshift-trigger
+    interceptors:
+    - ref:
+        name: github
+      params:
+      - name: secretRef
+        value:
+          secretName: github-secret
+          secretKey: secretToken
+    - ref:
+        name: cel
+      params:
+      - name: filter
+        value: "body.ref == 'refs/heads/master'"

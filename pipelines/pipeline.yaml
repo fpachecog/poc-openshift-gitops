@@ -1,0 +1,158 @@
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: poc-openshift-pipeline
+spec:
+  params:
+  - name: git-url
+    type: string
+    default: "https://github.com/fpachecog/poc-openshift.git"
+  - name: git-revision
+    type: string
+    default: "master"
+  
+  workspaces:
+  - name: shared-workspace
+
+  tasks:
+  - name: fetch-source
+    taskRef:
+      name: git-clone
+      kind: ClusterTask
+      apiVersion: tekton.dev/v1beta1
+    workspaces:
+    - name: output
+      workspace: shared-workspace
+    params:
+    - name: url
+      value: $(params.git-url)
+    - name: revision
+      value: $(params.git-revision)
+
+  - name: maven-build
+    taskRef:
+      name: maven
+      kind: ClusterTask
+      apiVersion: tekton.dev/v1beta1
+    runAfter:
+    - fetch-source
+    workspaces:
+    - name: source
+      workspace: shared-workspace
+    params:
+    - name: GOALS
+      value: ["clean", "package", "-DskipTests"]
+
+  - name: build-image
+    taskRef:
+      name: buildah
+      kind: ClusterTask
+      apiVersion: tekton.dev/v1beta1
+    runAfter:
+    - maven-build
+    workspaces:
+    - name: source
+      workspace: shared-workspace
+    params:
+    - name: IMAGE
+      value: "image-registry.openshift-image-registry.svc:5000/f-pachecogajardo-dev/poc-openshift:$(params.git-revision)"
+    - name: DOCKERFILE
+      value: ./Dockerfile
+    - name: CONTEXT
+      value: .
+
+  - name: deploy-app
+    taskRef:
+      name: openshift-client
+      kind: ClusterTask
+      apiVersion: tekton.dev/v1beta1
+    runAfter:
+    - build-image
+    params:
+    - name: SCRIPT
+      value: |
+        oc apply -f - <<EOF
+        apiVersion: apps/v1
+        kind: Deployment
+        metadata:
+          name: poc-openshift
+          labels:
+            app: poc-openshift
+        spec:
+          replicas: 1
+          selector:
+            matchLabels:
+              app: poc-openshift
+          template:
+            metadata:
+              labels:
+                app: poc-openshift
+            spec:
+              containers:
+              - name: poc-openshift
+                image: image-registry.openshift-image-registry.svc:5000/f-pachecogajardo-dev/poc-openshift:$(params.git-revision)
+                ports:
+                - containerPort: 8080
+                env:
+                - name: DB_HOST
+                  value: "postgresql"
+                - name: DB_USER
+                  valueFrom:
+                    secretKeyRef:
+                      name: postgresql-secret
+                      key: username
+                - name: DB_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: postgresql-secret
+                      key: password
+                - name: DB_NAME
+                  valueFrom:
+                    secretKeyRef:
+                      name: postgresql-secret
+                      key: database
+                resources:
+                  requests:
+                    memory: "256Mi"
+                    cpu: "100m"
+                  limits:
+                    memory: "512Mi"
+                    cpu: "500m"
+                livenessProbe:
+                  httpGet:
+                    path: /q/health/live
+                    port: 8080
+                  initialDelaySeconds: 30
+                readinessProbe:
+                  httpGet:
+                    path: /q/health/ready
+                    port: 8080
+                  initialDelaySeconds: 5
+        ---
+        apiVersion: v1
+        kind: Service
+        metadata:
+          name: poc-openshift
+        spec:
+          selector:
+            app: poc-openshift
+          ports:
+          - port: 8080
+            targetPort: 8080
+        ---
+        apiVersion: route.openshift.io/v1
+        kind: Route
+        metadata:
+          name: poc-openshift
+        spec:
+          to:
+            kind: Service
+            name: poc-openshift
+          port:
+            targetPort: 8080
+          tls:
+            termination: edge
+        EOF
+        
+        oc rollout status deployment/poc-openshift --timeout=300s
+        echo "App URL: https://$(oc get route poc-openshift -o jsonpath='{.spec.host}')"
